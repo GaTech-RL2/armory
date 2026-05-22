@@ -5,7 +5,7 @@
     "action_chunk_broker_type": "naive_async",
     "num_robots": 4,
     "trials_per_robot": 1,
-    "max_steps": 200,
+    "max_steps": 600,
     "control_hz": 20
   },
   "toxiproxy": {

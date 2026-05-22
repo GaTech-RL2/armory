@@ -364,7 +364,7 @@ def _submit_case(case_dir: pathlib.Path, *, num_robots: int, args: argparse.Name
         ]
     else:  # ice
         cmd += [
-            "--gres=gpu:L40S:1",
+            "--gres=gpu:l40s:1",
             "--ntasks=1",
             "--cpus-per-task=4",
             f"--mem={args.server_mem}",
@@ -386,11 +386,11 @@ def _submit_case(case_dir: pathlib.Path, *, num_robots: int, args: argparse.Name
         ]
     else:  # ice
         if num_robots > 20:
-            client_gpu_type = "L40S"
+            client_gpu_type = "l40s"
             client_cpus = num_robots
             n_client_gpus = math.ceil(client_cpus / 8)
         else:
-            client_gpu_type = "V100"
+            client_gpu_type = "a40"
             n_client_gpus = n_v100
         cmd += [
             "--nodes=1",
@@ -561,7 +561,9 @@ def parse_args() -> argparse.Namespace:
         "--cpus-per-robot",
         type=int,
         default=2,
-        help="Total CPU request per case = max(8, num_robots * this).",
+        help="Total CPU request per case = max(8, num_robots * this). With "
+        "MUJOCO_GL=osmesa the renderer runs on CPU, so each robot benefits "
+        "from more cores.",
     )
     parser.add_argument("--submit-collector", action="store_true")
     parser.add_argument("--stamp", default="")

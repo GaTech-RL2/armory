@@ -12,8 +12,26 @@ setup_armory_env() {
     export MPLBACKEND=Agg
     export TF_CPP_MIN_LOG_LEVEL="${TF_CPP_MIN_LOG_LEVEL:-2}"
     export ABSL_FLAGS_VERBOSITY="${ABSL_FLAGS_VERBOSITY:-0}"
+    # Default to EGL on GPU -- much faster than OSMesa (~50 ms vs ~200 ms per
+    # step). Per-worker init hangs are handled by a retry-with-timeout in
+    # run_libero.py rather than by switching renderer.
+    # OSMesa is kept available as an override: set MUJOCO_GL=osmesa
+    # PYOPENGL_PLATFORM=osmesa to fall back. The .osmesa/ conda prefix is
+    # only added to LD_LIBRARY_PATH when osmesa is requested, since loading
+    # conda's libstdc++ can collide with system/CUDA libs for EGL workloads.
     export MUJOCO_GL="${MUJOCO_GL:-egl}"
     export PYOPENGL_PLATFORM="${PYOPENGL_PLATFORM:-egl}"
+    export MESA_GL_VERSION_OVERRIDE="${MESA_GL_VERSION_OVERRIDE:-3.3}"
+    export GALLIUM_DRIVER="${GALLIUM_DRIVER:-llvmpipe}"
+    export LP_NUM_THREADS="${LP_NUM_THREADS:-1}"
+    export MESA_NO_ERROR="${MESA_NO_ERROR:-1}"
+    if [ "${MUJOCO_GL}" = "osmesa" ]; then
+        local repo_root
+        repo_root="$(find_repo_root)"
+        if [ -d "${repo_root}/.osmesa/lib" ]; then
+            export LD_LIBRARY_PATH="${repo_root}/.osmesa/lib:${LD_LIBRARY_PATH:-}"
+        fi
+    fi
 
     if [ -f "${HOME}/.bashrc" ]; then
         set +u

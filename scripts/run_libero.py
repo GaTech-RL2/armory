@@ -2,10 +2,12 @@ import datetime
 import json
 import logging
 import multiprocessing
+import os
 import pathlib
 import queue
 import shutil
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from typing import (
@@ -166,6 +168,7 @@ class Args(JsonArgs):
 _episode_queue: Any | None = None
 _progress_queue: Any | None = None
 _start_barrier: Any | None = None
+_egl_init_lock: Any | None = None
 _network_worker_contexts: dict[str, WorkerNetworkContext] | None = None
 
 
@@ -173,12 +176,15 @@ def _init_worker_shared(
     episode_queue,
     progress_queue,
     start_barrier,
+    egl_init_lock,
     network_worker_contexts: dict[str, WorkerNetworkContext] | None = None,
 ) -> None:
-    global _episode_queue, _progress_queue, _start_barrier, _network_worker_contexts
+    global _episode_queue, _progress_queue, _start_barrier, _egl_init_lock
+    global _network_worker_contexts
     _episode_queue = episode_queue
     _progress_queue = progress_queue
     _start_barrier = start_barrier
+    _egl_init_lock = egl_init_lock
     _network_worker_contexts = network_worker_contexts
 
 
@@ -217,6 +223,67 @@ class _StartupSyncSubscriber(_subscriber.Subscriber):
         return
 
 
+def _build_env_with_retry(
+    builder,
+    *,
+    lock,
+    robot_idx: int,
+    attempt_timeout_s: int,
+    max_attempts: int,
+):
+    """Run ``builder()`` under ``lock`` with a per-attempt timeout and retry.
+
+    The first env construction in a worker triggers EGL/MuJoCo init, which can
+    occasionally hang (NFS stall on mesh files, EGL driver flake, etc.). If
+    the worker holding the init lock hangs forever, every other worker waits
+    on the barrier and the case times out 460 s later. We instead run the
+    build in a watchdog thread and treat ``attempt_timeout_s`` as a soft
+    deadline. On timeout we release the lock so siblings can try, then loop
+    back and reattempt. The watchdog thread is daemonised; if it really is
+    stuck in C code it leaks until process exit, but that's fine because each
+    attempt is independent at the Python level.
+    """
+    last_error: BaseException | None = None
+    for attempt in range(1, max_attempts + 1):
+        result: dict = {}
+
+        def _runner():
+            try:
+                result["env"] = builder()
+            except BaseException as exc:  # noqa: BLE001
+                result["error"] = exc
+
+        with lock:
+            t = threading.Thread(target=_runner, daemon=True)
+            t.start()
+            t.join(attempt_timeout_s)
+            if not t.is_alive():
+                if "env" in result:
+                    return result["env"]
+                last_error = result.get("error")
+                # Workers are spawned, so they don't inherit the parent's
+                # logging handlers -- use print(flush=True) for visibility.
+                print(
+                    f"[Robot {robot_idx}] env build attempt {attempt}/{max_attempts} "
+                    f"raised: {last_error!r}",
+                    flush=True,
+                )
+                continue
+        # Watchdog fired: thread still alive after the timeout, lock has been
+        # released. Log and retry.
+        print(
+            f"[Robot {robot_idx}] env build attempt {attempt}/{max_attempts} "
+            f"timed out after {attempt_timeout_s}s; retrying",
+            flush=True,
+        )
+        last_error = TimeoutError(
+            f"env build did not complete within {attempt_timeout_s}s"
+        )
+    raise RuntimeError(
+        f"[Robot {robot_idx}] env build failed after {max_attempts} attempts"
+    ) from last_error
+
+
 def _robot_worker(worker_args: _WorkerArgs) -> None:
     """Worker process: initialize, then pull episodes from the shared queue until empty."""
     args = worker_args.args
@@ -226,6 +293,16 @@ def _robot_worker(worker_args: _WorkerArgs) -> None:
 
     # Stagger startup to avoid flooding the server with simultaneous warmup.
     time.sleep(robot_idx * 0.5)
+
+    # Pin each worker to one EGL device. robosuite's egl_context.py defaults
+    # device_idx to 0 when CUDA_VISIBLE_DEVICES lists multiple GPUs, so every
+    # worker piles onto device 0 and contention on the EGL stack causes
+    # intermittent init failures (manifesting as a broken startup barrier).
+    # Distributing workers round-robin across the visible GPUs avoids this.
+    _visible = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+    _gpu_ids = [g.strip() for g in _visible.split(",") if g.strip()]
+    if len(_gpu_ids) > 1:
+        os.environ["MUJOCO_EGL_DEVICE_ID"] = str(robot_idx % len(_gpu_ids))
 
     ws_host = args.host
     ws_port = args.port
@@ -270,6 +347,13 @@ def _robot_worker(worker_args: _WorkerArgs) -> None:
     # Single instance reused across episodes so _done persists across iterations.
     startup_sync = _StartupSyncSubscriber()
 
+    # First env construction triggers the per-process EGL_DISPLAY/CONTEXT init in
+    # robosuite. The NVIDIA EGL stack does not tolerate many concurrent inits on
+    # the same device -- with 10+ workers most calls hang past the barrier
+    # timeout. Serialize the first env construction across workers via a shared
+    # lock so EGL init happens one worker at a time.
+    first_env_built = False
+
     try:
         while True:
             try:
@@ -278,18 +362,37 @@ def _robot_worker(worker_args: _WorkerArgs) -> None:
                 break
 
             if settings.env == "libero":
-                raw_env, _ = libero_utils._get_libero_env(
-                    task_suite.get_task(episode.task_id),
-                    seed=args.seed + robot_idx,
-                )
-                env = LiberoSimEnvironment(
-                    env=raw_env,
-                    task_description=episode.task.language,
-                    initial_states=np.array([episode.initial_state]),
-                    resize_size=RESIZE_SIZE,
-                    max_episode_steps=settings.max_steps,
-                    control_hz=settings.control_hz,
-                )
+                def _build_libero_env():
+                    raw_env, _ = libero_utils._get_libero_env(
+                        task_suite.get_task(episode.task_id),
+                        seed=args.seed + robot_idx,
+                    )
+                    return LiberoSimEnvironment(
+                        env=raw_env,
+                        task_description=episode.task.language,
+                        initial_states=np.array([episode.initial_state]),
+                        resize_size=RESIZE_SIZE,
+                        max_episode_steps=settings.max_steps,
+                        control_hz=settings.control_hz,
+                    )
+
+                # First env construction triggers per-process EGL/MuJoCo init,
+                # which occasionally hangs (NFS stall, driver flake, ...). Wrap
+                # the locked build in a watchdog thread; on timeout we abandon
+                # the attempt, release the lock so siblings can proceed, and
+                # retry. The leaked thread is harmless if abandoned attempts
+                # eventually unblock.
+                if not first_env_built and _egl_init_lock is not None:
+                    env = _build_env_with_retry(
+                        _build_libero_env,
+                        lock=_egl_init_lock,
+                        robot_idx=robot_idx,
+                        attempt_timeout_s=90,
+                        max_attempts=3,
+                    )
+                    first_env_built = True
+                else:
+                    env = _build_libero_env()
             elif settings.env == "mock":
                 env = MockEnvironment(
                     max_episode_steps=settings.max_steps,
@@ -358,15 +461,27 @@ def run_robots(
         ep_queue: queue.Queue = queue.Queue()
         for ep in episodes:
             ep_queue.put(ep)
-        _init_worker_shared(ep_queue, None, None, network_worker_contexts)
+        _init_worker_shared(ep_queue, None, None, None, network_worker_contexts)
         _robot_worker(
             _WorkerArgs(args=args, settings=settings, server_metadata=server_metadata, robot_idx=0)
         )
     else:
         total_episodes = len(episodes)
         active_workers = min(settings.num_robots, total_episodes)
-        start_barrier = multiprocessing.Barrier(active_workers, timeout=60)
-        logging.info("Using one-time startup barrier across %d worker(s)", active_workers)
+        # First env construction is serialized across workers via egl_init_lock.
+        # _build_env_with_retry retries up to 3 times with a 90s per-attempt
+        # watchdog, so the barrier must outlast at least one full retry cycle
+        # for a single hung worker (~270s) plus the time for the other workers
+        # to finish their own serialized builds (~30s each). Otherwise the
+        # barrier breaks before the retry can recover.
+        barrier_timeout = max(300, 30 * active_workers + 270)
+        start_barrier = multiprocessing.Barrier(active_workers, timeout=barrier_timeout)
+        egl_init_lock = multiprocessing.Lock()
+        logging.info(
+            "Using one-time startup barrier across %d worker(s) with %ds timeout",
+            active_workers,
+            barrier_timeout,
+        )
 
         mp_episode_queue: multiprocessing.Queue = multiprocessing.Queue()
         for ep in episodes:
@@ -390,6 +505,7 @@ def run_robots(
                     mp_episode_queue,
                     progress_manager.queue,
                     start_barrier,
+                    egl_init_lock,
                     network_worker_contexts,
                 ),
             ) as pool:
