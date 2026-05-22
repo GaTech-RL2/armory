@@ -4,28 +4,17 @@ import itertools
 import logging
 import multiprocessing as mp
 import time
-from collections import deque, namedtuple
+from collections import deque
 from collections.abc import Mapping
 from typing import Any, TypeAlias
 
 from armory.scheduling.base import RequestScheduler
 from armory.scheduling.latency import LatencyTracker
 from armory.scheduling.mirror import Mirror, Robot
-from armory.serving.schemas import Idle, RobotID, SlotRequest
+from armory.serving.schemas import RobotID, SlotRequest
 
 logger = logging.getLogger(__name__)
-# logger.setLevel(logging.DEBUG)
-
-# Synthetic idle durations (seconds) the search may insert to defer the next
-# dispatch — letting robots progress until a better batch becomes schedulable.
-DEFAULT_IDLE_DURATIONS: tuple[float, ...] = (0.01,)
-
-
-def _serialize_action(action: "Batch | Idle") -> Any:
-    """JSON-friendly form of a schedule entry for debug notes."""
-    if isinstance(action, Idle):
-        return {"idle": action.duration}
-    return list(action)
+logger.setLevel(logging.DEBUG)
 
 
 def _action_time(robot: Robot) -> float:
@@ -71,10 +60,10 @@ def _mirror_summary(mirror: Mirror, now: float) -> str:
 
 
 Batch: TypeAlias = tuple[RobotID, ...]
-SearchNode: namedtuple = namedtuple("SearchNode", ["schedule", "batch_to_queue", "next_time_server_available", "node"])
+
 
 class IncrementalSearch:
-    """Frontier-based BFS over batches in ``[start_time, end_time]``.
+    """Frontier-based BFS over batches in ``[start_time, start_time + horizon]``.
 
     Each frontier entry carries a Mirror so we can resume from any node. ``step``
     pops the front node, restores its node, expands every candidate child, evaluates
@@ -87,30 +76,32 @@ class IncrementalSearch:
         self,
         mirror: Mirror,
         latency_tracker: LatencyTracker,
+        start_time: float,
+        horizon: float,
         max_depth: int = 5,
         action_horizon_multipliers: Mapping[int | str, float] | None = None,
-        max_batch_size: int = 1,
-        idle_durations: tuple[float, ...] = DEFAULT_IDLE_DURATIONS,
+        starvation_alpha: float = 0.5,
     ) -> None:
         self.latency_tracker = latency_tracker
-        self.start_time = mirror.next_time_server_available()
+        self.start_time = start_time
+        self.end_time = start_time + horizon
         self.max_depth = max_depth
+        self.starvation_alpha = starvation_alpha
         self.action_horizon_multipliers = _coerce_horizon_multipliers(action_horizon_multipliers)
-        self.max_batch_size = max_batch_size
-        self.idle_durations = tuple(idle_durations)
-        logger.debug("incremental search, action_horizon_multipliers=%s", self.action_horizon_multipliers)
+        # logger.debug("incremental search, action_horizon_multipliers=%s", self.action_horizon_multipliers)
+        # FIXME: don't access private
+        self.max_batch_size = max(latency_tracker._infer_latency.keys())
 
-        self.root_node = mirror.get_twin()
-        self.root_node.chunk_id_counter = itertools.count(1)
-        self.root_node.fast_forward(self.start_time)
-        self.initial_action_times = _action_times(self.root_node)
-        self.initial_starvation_times = _starvation_times(self.root_node)
+        self.snapshot = mirror.get_twin()
+        self.snapshot.chunk_id_counter = itertools.count(1)
+        self.snapshot.fast_forward(start_time)
+        self.initial_action_times = _action_times(self.snapshot)
+        self.initial_starvation_times = _starvation_times(self.snapshot)
         self._search_batch_id = itertools.count(1)
 
         self.best_objective: float = -float("inf")
         self.best_schedule: list[tuple[RobotID, ...]] = []
         self.nodes_visited = 0
-        self.all_evaluated: list[dict] = []
         # Per-op cumulative timings inside _expand (seconds): twin clone,
         # queue_batch, fast_forward, evaluate. Read by caller for diagnostics.
         self.op_time: dict[str, float] = {
@@ -121,25 +112,29 @@ class IncrementalSearch:
         }
         self.max_node_time: float = 0.0
 
-        self.search_level = 0
+        root_node = self.snapshot.get_twin()
         self.frontier: deque[tuple[tuple[Batch, ...], Batch, float, Mirror]] = deque()
+        for batch in self._candidate_batches(root_node):
+            self.frontier.append(((), batch, start_time, root_node))
 
-        for batch in self._candidate_actions(self.root_node, allow_idle=True):
-            self.frontier.append(SearchNode((), batch, self.start_time, self.root_node))
+        greedy_fallback = self._greedy()
+        self._evaluate(
+            (greedy_fallback,),
+            self.start_time + self.latency_tracker.infer_latency(len(greedy_fallback)),
+            root_node,
+        )
 
     def is_done(self) -> bool:
         return not self.frontier
 
     def step(self, budget_nodes: int = 32) -> None:
-        """Searches until it finishes budget nodes or it finishes one depth, whichever comes first."""
         for _ in range(budget_nodes):
             if self.is_done():
                 return
-            self._expand(*self.frontier.popleft())
-            if not self.is_done() and len(self.frontier[0].schedule) > self.search_level:
-                assert len(self.frontier[0].schedule) == self.search_level + 1
-                self.search_level += 1
-                return
+            parent_schedule, queued_batch, parent_gpu_end_time, parent_node = (
+                self.frontier.popleft()
+            )
+            self._expand(parent_schedule, queued_batch, parent_gpu_end_time, parent_node)
 
     def best(self) -> list[Batch]:
         return list(self.best_schedule)
@@ -162,19 +157,19 @@ class IncrementalSearch:
     #         tuple(sorted_robot_ids[:size])
     #         for size in range(min(len(sorted_robot_ids), self.max_batch_size), 0, -1)
     #     )
-    #     # sorted_robot_ids_by_priority = sorted(
-    #     #     schedulable_robot_ids,
-    #     #     key=lambda rid: (
-    #     #         self.action_horizon_multipliers[mirror.robots[rid].max_execution_horizon],
-    #     #         -deadlines[rid],
-    #     #     ),
-    #     #     reverse=True,
-    #     # )
-    #     # priority_batches = tuple(
-    #     #     tuple(sorted_robot_ids_by_priority[:size])
-    #     #     for size in range(min(len(sorted_robot_ids), self.max_batch_size), 0, -1)
-    #     # )
-    #     return edf_batches # + priority_batches
+    #     sorted_robot_ids_by_priority = sorted(
+    #         schedulable_robot_ids,
+    #         key=lambda rid: (
+    #             self.action_horizon_multipliers[mirror.robots[rid].max_execution_horizon],
+    #             -deadlines[rid],
+    #         ),
+    #         reverse=True,
+    #     )
+    #     priority_batches = tuple(
+    #         tuple(sorted_robot_ids_by_priority[:size])
+    #         for size in range(min(len(sorted_robot_ids), self.max_batch_size), 0, -1)
+    #     )
+    #     return edf_batches + priority_batches
 
     ## everything version
     # if mirror.last_queued_batch_robot_ids:
@@ -192,6 +187,9 @@ class IncrementalSearch:
 
         deadlines = mirror.deadlines()
         sorted_robot_ids = sorted(schedulable_robot_ids, key=lambda rid: deadlines[rid])
+        if mirror.last_queued_batch_robot_ids:
+            prev_set = set(mirror.last_queued_batch_robot_ids)
+            sorted_robot_ids = [rid for rid in sorted_robot_ids if rid not in prev_set]
 
         if not sorted_robot_ids:
             return ()
@@ -228,18 +226,6 @@ class IncrementalSearch:
 
         return tuple(batches)
 
-    def _candidate_actions(
-        self, mirror: Mirror, *, allow_idle: bool
-    ) -> list["Batch | Idle"]:
-        """Real dispatch batches plus, when ``allow_idle``, one synthetic idle
-        per configured duration. ``allow_idle`` is False right after an idle so
-        we never chain idles back-to-back (idle 10ms + idle 10ms is already
-        covered by the single idle 20ms candidate)."""
-        actions: list["Batch | Idle"] = list(self._candidate_batches(mirror))
-        if allow_idle:
-            actions.extend(Idle(d) for d in self.idle_durations)
-        return actions
-
     def _expand(
         self,
         parent_schedule: tuple[Batch, ...],
@@ -247,24 +233,38 @@ class IncrementalSearch:
         gpu_end_time: float,
         parent_node: Mirror,
     ):
+        next_time = gpu_end_time + self.latency_tracker.infer_latency(len(queued_batch))
+        if next_time > self.end_time:
+            return
+
+        t0 = time.perf_counter()
         node = parent_node.get_twin()
-        if isinstance(queued_batch, Idle):
-            next_time = gpu_end_time + queued_batch.duration
-            node.queue_idle(queued_batch.duration, next(self._search_batch_id))
-        else:
-            next_time = gpu_end_time + self.latency_tracker.infer_latency(len(queued_batch))
-            node.queue_batch(list(queued_batch), next(self._search_batch_id), origin="searched")
+        t1 = time.perf_counter()
+        node.queue_batch(list(queued_batch), next(self._search_batch_id), origin="searched")
         schedule = parent_schedule + (queued_batch,)
+        t2 = time.perf_counter()
         node.fast_forward(next_time)
+        t3 = time.perf_counter()
 
         self._evaluate(schedule, next_time, node)
+        t4 = time.perf_counter()
+
+        node_total = t4 - t0
+        if node_total > self.max_node_time:
+            self.max_node_time = node_total
+
+        self.op_time["twin"] += t1 - t0
+        self.op_time["queue"] += t2 - t1
+        self.op_time["fastforward"] += t3 - t2
+        self.op_time["evaluate"] += t4 - t3
 
         self.nodes_visited += 1
         if len(schedule) == self.max_depth:
             return
 
-        for batch in self._candidate_actions(node, allow_idle=not isinstance(queued_batch, Idle)):
-            self.frontier.append(SearchNode(schedule, batch, next_time, node))
+        candidate_batches = self._candidate_batches(node)
+        for batch in candidate_batches:
+            self.frontier.append((schedule, batch, next_time, node))
 
     # def _evaluate(self, schedule: tuple[Batch, ...], gpu_end_time: float, node: Mirror) -> None:
     #     # Clone before walking to horizon — _expand reuses ``node`` for child
@@ -332,19 +332,6 @@ class IncrementalSearch:
             for rid in new_times
         )
         objective = gained / gpu_time
-        deadlines = node.deadlines()
-        self.all_evaluated.append(
-            {
-                "schedule": [_serialize_action(b) for b in schedule],
-                "objective": objective,
-                "gpu_end_time": gpu_end_time,
-                "gpu_time": gpu_time,
-                "gained": gained,
-                "action_times": dict(new_times),
-                "deadlines": dict(deadlines),
-                "mirror_state": node.to_dict(),
-            }
-        )
         if objective > self.best_objective:
             self.best_objective = objective
             self.best_schedule = list(schedule)
@@ -374,6 +361,16 @@ class IncrementalSearch:
     #             [b for b in schedule],
     #         )
 
+    def _greedy(self) -> Batch:
+        schedulable_robot_ids = self.snapshot.schedulable_robot_ids()
+        deadlines = self.snapshot.deadlines()
+        return tuple(
+            sorted(schedulable_robot_ids, key=lambda robot_id: deadlines[robot_id])[
+                : self.max_batch_size
+            ]
+        )
+
+
 class LookaheadActionsScheduler(RequestScheduler):
     """Plan one batch per tick, using GPU slack to search.
 
@@ -388,21 +385,23 @@ class LookaheadActionsScheduler(RequestScheduler):
         batch_queue: mp.Queue,
         max_batch_size: int = 1,
         *,
+        horizon: float = 1.0,
         max_depth: int = 3,
         max_in_flight: int = 3,
         step_budget_nodes: int = 8,
         scheduling_buffer: float = 0.05,
         action_horizon_multipliers: Mapping[int | str, float] | None = None,
-        idle_durations: tuple[float, ...] = DEFAULT_IDLE_DURATIONS,
+        starvation_alpha: float = 0.5,
     ) -> None:
         super().__init__(batch_queue, max_batch_size)
+        self.horizon = horizon
         self.max_depth = max_depth
         self.max_in_flight = max_in_flight
         self.step_budget_nodes = step_budget_nodes
         self.scheduling_buffer = scheduling_buffer
         self.action_horizon_multipliers = _coerce_horizon_multipliers(action_horizon_multipliers)
-        self.idle_durations = tuple(idle_durations)
-        logger.debug("lookahead actions scheduler, action_horizon_multipliers=%s", self.action_horizon_multipliers)
+        # logger.debug("lookahead actions scheduler, action_horizon_multipliers=%s", self.action_horizon_multipliers)
+        self.starvation_alpha = starvation_alpha
 
     def get_next_batches(
         self, candidates: list[SlotRequest]
@@ -432,17 +431,18 @@ class LookaheadActionsScheduler(RequestScheduler):
         in_flight = self.mirror.in_flight_batches_count
         dispatch_budget = max(0, self.max_in_flight - in_flight)
 
-        logger.debug(
-            "search start: robots=%d slack=%+.3fs in_flight=%d budget=%d | %s",
-            len(self.mirror.robots),
-            slack,
-            in_flight,
-            dispatch_budget,
-            _mirror_summary(self.mirror, next_avail),
-        )
+        # logger.debug(
+        #     "search start: robots=%d slack=%+.3fs in_flight=%d budget=%d | %s",
+        #     len(self.mirror.robots),
+        #     slack,
+        #     in_flight,
+        #     dispatch_budget,
+        #     _mirror_summary(self.mirror, next_avail),
+        # )
 
         notes: dict[str, Any] = {
             "rule": "lookahead_actions",
+            "horizon": self.horizon,
             "max_depth": self.max_depth,
             "max_in_flight": self.max_in_flight,
             "step_budget_nodes": self.step_budget_nodes,
@@ -456,18 +456,19 @@ class LookaheadActionsScheduler(RequestScheduler):
             "phases": phases,
         }
 
-        logger.debug(
-            "lookahead stage=search_init max_batch_size=%d max_depth=%d", self._max_batch_size, self.max_depth
-        )
+        # logger.debug(
+        #     "lookahead stage=search_init horizon=%.3fs max_depth=%d", self.horizon, self.max_depth
+        # )
 
         search_init_start = time.time()
         search = IncrementalSearch(
             self.mirror,
             self.latency_tracker,
+            next_avail,
+            self.horizon,
             self.max_depth,
             self.action_horizon_multipliers,
-            self._max_batch_size,
-            self.idle_durations,
+            self.starvation_alpha,
         )
         search_started_at = time.time()
         _phase("search_init", search_init_start, search_started_at)
@@ -476,7 +477,7 @@ class LookaheadActionsScheduler(RequestScheduler):
         step_end = search_started_at
         while (
             not search.is_done()
-            and (search_iters < 1 or (self.mirror.next_time_server_available() - time.time()) > self.scheduling_buffer) 
+            and (self.mirror.next_time_server_available() - time.time()) > self.scheduling_buffer
         ):
             if self._drain_fn is not None:
                 self._drain_fn()
@@ -488,11 +489,11 @@ class LookaheadActionsScheduler(RequestScheduler):
             search_iters += 1
         search_end = step_end
         search_duration = search_end - search_started_at
-        remaining_slack = self.mirror.next_time_server_available() - search_end
-        max_step = max(step_durations, default=0.0)
-        avg_step = (sum(step_durations) / len(step_durations)) if step_durations else 0.0
-        nodes = search.nodes_visited
-        per_node = (search_duration / nodes) if nodes else 0.0
+        # remaining_slack = self.mirror.next_time_server_available() - search_end
+        # max_step = max(step_durations, default=0.0)
+        # avg_step = (sum(step_durations) / len(step_durations)) if step_durations else 0.0
+        # nodes = search.nodes_visited
+        # per_node = (search_duration / nodes) if nodes else 0.0
         # logger.debug(
         #     "lookahead search inter_call=%+.3fs slack_in=%+.3fs slack_out=%+.3fs buffer=%.3fs "
         #     "iters=%d nodes=%d budget=%d total=%.4fs max_step=%.4fs avg_step=%.4fs "
@@ -517,6 +518,8 @@ class LookaheadActionsScheduler(RequestScheduler):
         #     in_flight,
         #     len(candidates),
         #     search.is_done(),
+        #     gc_counts_before,
+        #     gc_counts_after,
         # )
 
         notes.update(
@@ -528,27 +531,22 @@ class LookaheadActionsScheduler(RequestScheduler):
                     None if search.best_objective == -float("inf") else search.best_objective
                 ),
                 "best_schedule_depth": len(search.best_schedule),
-                "best_schedule": [_serialize_action(b) for b in search.best_schedule],
-                "all_evaluated": search.all_evaluated,
+                "best_schedule": [list(b) for b in search.best_schedule],
             }
         )
 
         best = search.best()
 
         notes["mode"] = "search"
-        # Commit the plan prefix: real batches become SlotRequest lists; idle
-        # actions pass through as-is for base.schedule to dispatch as GPU sleeps.
-        batches: list[list[SlotRequest] | Idle] = [
-            action
-            if isinstance(action, Idle)
-            else [self._latest_requests[rid] for rid in action]
-            for action in best[:dispatch_budget]
+        batches: list[list[SlotRequest]] = []
+        batches = [
+            [self._latest_requests[rid] for rid in batch] for batch in best[:dispatch_budget]
         ]
         _phase("postprocess", search_end, time.time())
-        logger.debug(
-            "lookahead stage=return mode=search batches=%d plan_depth=%d objective=%.4f",
-            len(batches),
-            len(best),
-            search.best_objective,
-        )
+        # logger.debug(
+        #     "lookahead stage=return mode=search batches=%d plan_depth=%d objective=%.4f",
+        #     len(batches),
+        #     len(best),
+        #     search.best_objective,
+        # )
         return batches, notes
