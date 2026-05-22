@@ -31,7 +31,7 @@ import logging
 from itertools import pairwise
 import time
 from collections import deque
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 from armory.scheduling.latency import LatencyTracker
 from armory.serving.schemas import (
@@ -63,7 +63,7 @@ class ChunkContext:
     arrival_time: float  # estimated/actual time the chunk lands on the robot
     execution_start_step: int = 0  # client step when new chunk became available
     first_executed_index: int = 0  # index within chunk where actual execution started
-
+    debug_info: dict[str, Any] = field(default_factory=dict)
 
 class Robot:
     """Mirror of a single robot's control steps and action chunks.
@@ -148,7 +148,7 @@ class Robot:
 
     def queue_chunk(self, chunk: ActionChunk) -> None:
         self.chunks.append(chunk)
-        # self.assert_consistency()
+        self.assert_consistency()
 
     def apply_response(self, chunk_id: int, response: InferResponse, arrival_time: float) -> None:
         """A queued chunk has come back from inference. Refresh the chunk and
@@ -228,7 +228,7 @@ class Robot:
         self, dispatch_time: float, arrival_time: float | None = None
     ) -> ChunkContext:
         # NOTE: assumes time has been simulated up until dispatch_time
-        assert self.steps[-1].time + 1 / self.control_hz > dispatch_time
+        assert self.steps[-1].time + (1 / self.control_hz) > dispatch_time, f"time has not been simulated up until dispatch_time {dispatch_time}, steps: {self.steps}, next step time would be {self.steps[-1].time + (1 / self.control_hz)}"
         if arrival_time is None:
             arrival_time = dispatch_time + self.latency_tracker.action_latency(self.robot_id)
 
@@ -236,7 +236,7 @@ class Robot:
         control_step = self.get_latest_control_step_before(obs_cutoff)
 
         observation_step = control_step.observation_step
-        action_start_index = control_step.action_step or control_step.next_action_step
+        action_start_index = control_step.action_step if control_step.action_step is not None else control_step.next_action_step
 
         step = self.steps[-1]
         while step.time < arrival_time:
@@ -258,6 +258,15 @@ class Robot:
             arrival_time=arrival_time,
             execution_start_step=execution_start_step,
             first_executed_index=first_executed_index,
+            debug_info={
+                "steps": [str(s) for s in self.steps],
+                "dispatch_time": dispatch_time,
+                "arrival_time": arrival_time,
+                "control_step": control_step,
+                "step": step,
+                "execution_start_step": execution_start_step,
+                "first_executed_index": first_executed_index,
+            },
         )
 
     def _context_at_arrival(self, arrival_time: float) -> ChunkContext:
@@ -265,17 +274,30 @@ class Robot:
 
         obs_cutoff is rolled back from arrival_time through both action and
         observation latency, mirroring how the GPU saw the world when it
-        produced this chunk."""
+        produced this chunk. When obs_cutoff falls past the latest real step
+        (typical for in-flight chunks recomputed by ``bump_arrival``), simulate
+        forward past it so ``action_index_start`` reflects what the robot's
+        ``next_action_step`` will be at obs time — not whatever it is right
+        now, which doesn't yet account for upstream queued chunks."""
         action_latency = self.latency_tracker.action_latency(self.robot_id)
         obs_cutoff = (
             arrival_time - action_latency - self.latency_tracker.observation_latency(self.robot_id)
         )
-        control_step = self.get_latest_control_step_before(obs_cutoff)
-
-        observation_step = control_step.observation_step
-        action_start_index = control_step.action_step or control_step.next_action_step
 
         step = self.steps[-1]
+        if step.time >= obs_cutoff:
+            control_step = self.get_latest_control_step_before(obs_cutoff)
+        else:
+            while True:
+                next_step = self.advance_step(step)
+                if next_step.time >= obs_cutoff:
+                    break
+                step = next_step
+            control_step = step
+
+        observation_step = control_step.observation_step
+        action_start_index = control_step.action_step if control_step.action_step is not None else control_step.next_action_step
+
         while step.time < arrival_time:
             step = self.advance_step(step)
 
@@ -301,10 +323,9 @@ class Robot:
         """Debug-time invariant checks. Remove the call sites once we're
         confident the producers can't violate them."""
         for prev, curr in pairwise(self.chunks):
-            if prev.action_index_start + prev.max_execution_horizon < curr.action_index_start:
-                raise ValueError(
-                    f"Gap in chunks between {prev.chunk_id} and {curr.chunk_id}: {self.chunks}"
-                )
+            assert prev.action_index_start + prev.max_execution_horizon >= curr.action_index_start, f"Gap in chunks between {prev.chunk_id} and {curr.chunk_id}: {self.chunks}"
+            # NOTE: I wanted to add this assert, but it fails when a completion/ack causes a queued chunk to become redundant
+            # assert prev.action_index_start < curr.action_index_start, f"Backward chunks {prev.chunk_id} and {curr.chunk_id}: {self.chunks}"
 
     def assert_step_consistency(self) -> None:
         for prev, curr in pairwise(self.steps):
@@ -320,7 +341,7 @@ class Robot:
     def max_overall_action_step(self) -> int:
         if not self.chunks:
             return -1
-        return max(c.action_index_start + c.max_execution_horizon - 1 for c in self.chunks)
+        return self.chunks[-1].action_index_start + self.chunks[-1].max_execution_horizon - 1
 
     def get_latest_control_step_before(self, time: float) -> ControlStep | None:
         for step in reversed(self.steps):
@@ -397,7 +418,7 @@ class Robot:
         executed_steps = self.steps[-1].next_action_step
         return total_steps - executed_steps
 
-    def step_forward(self, time: float) -> None:
+    def step_forward(self, time_end: float) -> None:
         # Hot path: inlines advance_step + action_is_available and exploits the
         # fact that both ``action_step`` (= prev next_action_step) and ``time``
         # are monotonic non-decreasing across iterations. A cursor advances
@@ -405,59 +426,37 @@ class Robot:
         # we don't rescan them every tick.
         steps = self.steps
         prev_step = steps[-1]
-        if prev_step.time >= time:
+        if prev_step.time >= time_end:
             return
 
-        chunks = self.chunks
-        n_chunks = len(chunks)
-        chunk_starts = [c.action_index_start + c.first_executed_index for c in chunks]
-        chunk_ends = [c.action_index_start + c.max_execution_horizon - 1 for c in chunks]
-        chunk_ais = [c.action_index_start for c in chunks]
-        chunk_arrivals = [c.arrival_time for c in chunks]
-
         dt = 1.0 / self.control_hz
+
+        time = prev_step.time + dt
+        observation_step = prev_step.observation_step + 1
+        action_step = prev_step.next_action_step
+
         chunk_idx = 0
-
-        prev_time = prev_step.time
-        prev_obs = prev_step.observation_step
-        prev_next_action = prev_step.next_action_step
-
-        while prev_time < time:
-            next_time = prev_time + dt
-            action_step = prev_next_action
-
-            # Advance cursor past chunks that end before action_step.
-            while chunk_idx < n_chunks and chunk_ends[chunk_idx] < action_step:
+        while time < time_end:
+            # Go to the latest chunk that has arrived by the current time
+            while chunk_idx + 1 < len(self.chunks) and self.chunks[chunk_idx + 1].arrival_time <= time:
                 chunk_idx += 1
+            
+            is_available = (chunk_idx < len(self.chunks) and self.chunks[chunk_idx].arrival_time <= time and action_step <= self.chunks[chunk_idx].last_action_index)
 
-            # Walk forward while chunks overlap with action_step on action_index_start.
-            is_available = False
-            i = chunk_idx
-            while i < n_chunks and chunk_ais[i] <= action_step:
-                if chunk_starts[i] <= action_step and chunk_arrivals[i] <= next_time:
-                    is_available = True
-                    break
-                i += 1
+            current_action_step = action_step if is_available else None
+            next_action_step = action_step + 1 if is_available else action_step
 
-            if is_available:
-                new_action = action_step
-                new_next_action = action_step + 1
-            else:
-                new_action = None
-                new_next_action = action_step
-
-            new_obs = prev_obs + 1
             steps.append(
                 ControlStep(
-                    time=next_time,
-                    observation_step=new_obs,
-                    action_step=new_action,
-                    next_action_step=new_next_action,
+                    time=time,
+                    observation_step=observation_step,
+                    action_step=current_action_step,
+                    next_action_step=next_action_step,
                 )
             )
-            prev_time = next_time
-            prev_obs = new_obs
-            prev_next_action = new_next_action
+            time += dt
+            observation_step += 1
+            action_step = next_action_step
 
     def next_chunk_start(self, cs: ControlStep) -> int:
         """Action index the next queued chunk should start at, given control step ``cs``."""
@@ -533,6 +532,7 @@ class Mirror:
         # used by schedulers that want a "no back-to-back" view of the most
         # recent dispatch.
         self.last_queued_batch_robot_ids: tuple[RobotID, ...] = ()
+        self.latest_fast_forward_time: float = 0.0
 
     @property
     def in_flight_batches_count(self) -> int:
@@ -621,6 +621,13 @@ class Mirror:
                 execution_start_step=chunk_context.execution_start_step,
                 first_executed_index=chunk_context.first_executed_index,
                 origin=origin,
+                debug_info={
+                    "dispatch_time": dispatch_time,
+                    "infer_lat": infer_lat,
+                    "action_latency": self.latency_tracker.action_latency(robot_id),
+                    "arrival_time": arrival_time,
+                    "chunk_context": chunk_context,
+                },
             )
             self.robots[robot_id].queue_chunk(chunk)
             chunks.append(chunk)
@@ -634,6 +641,26 @@ class Mirror:
         )
         self.last_queued_batch_robot_ids = tuple(batch)
         return chunks
+
+    def queue_idle(self, duration: float, batch_id: int) -> None:
+        """Register a synthetic batch that occupies the server for ``duration``
+        without producing any chunks.
+
+        Mirrors ``queue_batch``'s GPU-timing bookkeeping (an in-flight Batch with
+        a chained ``completion_time``) so ``next_time_server_available`` reflects
+        the idle window — both in production and inside speculative search twins,
+        where it keeps downstream ``schedulable_robot_ids`` / ``deadlines`` from
+        being computed at a too-early dispatch time."""
+        dispatch_time = self.next_time_server_available()
+        self.in_flight_batches.append(
+            Batch(
+                batch_id=batch_id,
+                robot_ids=[],
+                chunk_ids=[],
+                completion_time=dispatch_time + duration,
+            )
+        )
+        self.last_queued_batch_robot_ids = ()
 
     def update_batch_completion(self, batch: ResponseBatch) -> None:
         """Refine each chunk's arrival_time once GPU inference has completed."""
@@ -729,6 +756,8 @@ class Mirror:
             completed = self.in_flight_batches.popleft()
             self.last_batch_completed_time = completed.completion_time
 
+        self.latest_fast_forward_time = max(self.latest_fast_forward_time, time)
+
     def get_twin(self) -> Mirror:
         """Shallow twin for speculative planning.
 
@@ -745,6 +774,7 @@ class Mirror:
         twin.chunk_id_counter = self.chunk_id_counter
         twin.robots = {rid: robot._clone_for_twin() for rid, robot in self.robots.items()}
         twin.last_queued_batch_robot_ids = self.last_queued_batch_robot_ids
+        twin.latest_fast_forward_time = self.latest_fast_forward_time
         return twin
 
     def deadlines(self) -> dict[RobotID, float]:
@@ -767,4 +797,5 @@ class Mirror:
             "last_batch_completed_time_rel": (
                 self.last_batch_completed_time - now if self.last_batch_completed_time > 0 else None
             ),
+            "latest_fast_forward_time": self.latest_fast_forward_time,
         }
