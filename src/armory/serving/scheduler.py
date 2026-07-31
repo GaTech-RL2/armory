@@ -25,6 +25,10 @@ from armory.serving.config import ServerConfig
 from armory.serving.schemas import (
     AckNotification,
     BatchProfile,
+    GpuPrepared,
+    PrepareAck,
+    PrepareGpu,
+    PrepareScheduler,
     Reconfigure,
     ResetAll,
     ResponseBatch,
@@ -63,6 +67,7 @@ class SchedulerWorker:
         config: ServerConfig,
         ready_event: Event,
         log_queue: mp.Queue | None = None,
+        control_ack_queue: mp.Queue | None = None,
     ) -> None:
         self.sched_in_ep = sched_in_ep
         self.result_ep = result_ep
@@ -71,6 +76,8 @@ class SchedulerWorker:
         self.config = config
         self.ready_event = ready_event
         self.log_queue = log_queue
+        self.control_ack_queue = control_ack_queue
+        self._pending_prepares: dict[str, tuple[RequestScheduler, ServerConfig]] = {}
 
     def run(self) -> None:
         signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -136,7 +143,10 @@ class SchedulerWorker:
             self._process_server_messages(req_sock)
 
             # logger.debug("tick=%d stage=schedule_begin", tick)
-            decisions = self._current_scheduler.schedule()
+            # PrepareGpu is already in the work queue. Do not let the old
+            # scheduler enqueue anything behind that barrier while the GPU and
+            # result-stream acknowledgments are still in flight.
+            decisions = [] if self._pending_prepares else self._current_scheduler.schedule()
 
             if decisions:
                 try:
@@ -167,8 +177,19 @@ class SchedulerWorker:
         # process new requests and decide whether to schedule.
         while result_sock.poll(0):
             msg = result_sock.recv_pyobj(zmq.NOBLOCK)
-            assert isinstance(msg, ResponseBatch), f"Unexpected message: {type(msg).__name__}"
-            scheduler.on_batch_completed(msg)
+            if isinstance(msg, ResponseBatch):
+                scheduler.on_batch_completed(msg)
+            elif isinstance(msg, GpuPrepared):
+                pending = self._pending_prepares.pop(msg.operation_id, None)
+                if pending is None:
+                    logger.warning("Ignoring unexpected GPU prepare ack: %s", msg.operation_id)
+                    continue
+                replacement, config = pending
+                self._install_scheduler(replacement, config)
+                self._send_prepare_ack(msg.operation_id)
+                logger.info("Run prepare complete: operation_id=%s", msg.operation_id)
+            else:
+                raise AssertionError(f"Unexpected message: {type(msg).__name__}")
 
     def _process_server_messages(self, req_sock: zmq.Socket) -> None:
         while req_sock.poll(0):
@@ -182,6 +203,8 @@ class SchedulerWorker:
                 logger.info("Received ResetAll: cleared scheduler + mirror state")
             elif isinstance(msg, Reconfigure):
                 self._handle_reconfigure(msg)
+            elif isinstance(msg, PrepareScheduler):
+                self._handle_prepare(msg)
             elif isinstance(msg, SlotRequest):
                 scheduler.update(msg)
                 logger.debug("Received slot request: %s", msg)
@@ -216,24 +239,66 @@ class SchedulerWorker:
         return scheduler
 
     def _handle_reconfigure(self, msg: Reconfigure) -> None:
-        if msg.config.scheduler.scheduling_algorithm not in SCHEDULER_REGISTRY:
-            # WS main validates before publishing; this branch is defence-in-depth.
-            logger.error(
-                "Reconfigure ignored: unknown algorithm %r (available: %s)",
-                msg.config.scheduler.scheduling_algorithm,
-                sorted(SCHEDULER_REGISTRY),
-            )
+        replacement, error = self._build_replacement(msg.config)
+        if error is not None:
             return
+        assert replacement is not None
+        self._install_scheduler(replacement, msg.config)
+
+    def _handle_prepare(self, msg: PrepareScheduler) -> None:
+        replacement, error = self._build_replacement(msg.config)
+        if error is not None:
+            self._send_prepare_ack(msg.operation_id, error=error)
+            return
+        assert replacement is not None
+
+        self._pending_prepares[msg.operation_id] = (replacement, msg.config)
         try:
-            new_scheduler = self._build_scheduler(msg.config)
-        except Exception:
+            # This worker is the sole RequestBatch producer, so the barrier is
+            # ordered after every old batch even if the mp.Queue feeder thread
+            # has not flushed them yet.
+            self.batch_queue.put_nowait(PrepareGpu(msg.operation_id))
+        except Exception as exc:
+            self._pending_prepares.pop(msg.operation_id, None)
+            logger.exception("Could not enqueue GPU prepare barrier")
+            self._send_prepare_ack(msg.operation_id, error=repr(exc))
+            return
+        logger.info("Run prepare waiting for GPU: operation_id=%s", msg.operation_id)
+
+    def _build_replacement(
+        self, config: ServerConfig
+    ) -> tuple[RequestScheduler | None, str | None]:
+        algorithm = config.scheduler.scheduling_algorithm
+        if algorithm not in SCHEDULER_REGISTRY:
+            # WS main validates before publishing; this branch is defence-in-depth.
+            error = f"unknown algorithm {algorithm!r} (available: {sorted(SCHEDULER_REGISTRY)})"
+            logger.error("Scheduler replacement ignored: %s", error)
+            return None, error
+        try:
+            new_scheduler = self._build_scheduler(config)
+        except Exception as exc:
             logger.exception(
                 "Reconfigure failed to construct %s; keeping current scheduler",
-                msg.config,
+                config,
             )
-            return
+            return None, repr(exc)
         for batch_size, latency in self._batch_profile.items():
             new_scheduler.latency_tracker.update_infer(batch_size, latency)
-        self._current_scheduler = new_scheduler
-        self.config = msg.config
-        logger.info("Reconfigured scheduler: %s", msg.config)
+        return new_scheduler, None
+
+    def _install_scheduler(
+        self,
+        scheduler: RequestScheduler,
+        config: ServerConfig,
+    ) -> None:
+        self._current_scheduler = scheduler
+        self.config = config
+        logger.info("Reconfigured scheduler: %s", config)
+
+    def _send_prepare_ack(self, operation_id: str, *, error: str | None = None) -> None:
+        if self.control_ack_queue is None:
+            logger.error("No control ack queue for prepare operation %s", operation_id)
+            return
+        self.control_ack_queue.put_nowait(
+            PrepareAck(operation_id=operation_id, worker="scheduler", error=error)
+        )

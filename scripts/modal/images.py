@@ -211,6 +211,7 @@ gpu_server_image = _add_server_third_party_sources(
             .env(_CUDA_SERVER_ENV)
             .workdir(str(REMOTE_ROOT)),
             "server",
+            "evaluation",
         ),
         "armory",
         "evaluation",

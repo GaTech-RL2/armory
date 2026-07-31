@@ -1,65 +1,56 @@
-# Running & testing on Modal
+# Running and testing on Modal
 
-**You can test this infra by actually running it on Modal.** You don't need a local
-GPU — `mock` mode is a couple of cheap CPU containers that finish in minutes and
-exercise the whole path (server ↔ client over a tunnel). Use it to smoke-test any
-change to the serving/scheduling/eval plumbing before reaching for a real GPU run.
+Modal can exercise the complete server-to-client path without a local GPU.
+`mock` mode is the inexpensive smoke test; `gpu` mode runs the real experiment.
+Before launching, `modal profile current` should print an authenticated profile.
 
-Prereq: `modal profile current` should print a profile (auth is already set up on
-dev machines). Every run prints a `modal.com/apps/...` dashboard link.
+## Modes and resources
 
-## The three modes
+A run uses separate policy-server and client containers connected through a
+`modal.forward` TCP tunnel. `--mode` selects both sides together:
 
-A run is a **policy server** and a **client**, each on its own container, bridged
-by a `modal.forward` TCP tunnel plus a pair of ephemeral `modal.Dict`s. `--mode`
-picks both ends at once — it fixes the workers, the agent, and the environment
-backend, so the configs can't contradict it:
+| mode | server | client | purpose |
+| --- | --- | --- | --- |
+| `gpu` | π0.5/GR00T on one L40S | LIBERO on one T4 | real evaluation |
+| `mock` | mock policy on CPU | mock environments on CPU | serving/eval smoke test |
+| `runtime` | no server | LIBERO on one T4 | environment/runtime debugging |
 
-| `--mode`  | server                           | client                       | use it for                             |
-| --------- | -------------------------------- | ---------------------------- | -------------------------------------- |
-| `gpu`     | real π0.5 / GR00T on an **L40S** | LIBERO sim on a **T4** (EGL) | the real experiment                    |
-| `mock`    | mock policy, **CPU**             | mock envs, **CPU**           | fast/cheap iteration; timing preserved |
-| `runtime` | none — the agent returns nulls   | LIBERO sim on a **T4**       | debugging the env/agent loop alone     |
+Workers use Modal's `us-east` region. A real server requests 4 CPUs and 16 GiB of
+host memory. A LIBERO client requests one CPU per robot plus two buffer CPUs
+(capped at 16), and `max(16 GiB, 3 GiB x allocated CPUs)` of host memory.
+Single-case workers have a two-hour timeout, pooled L40S workers have a 12-hour
+timeout, and client subprocesses have a separate 90-minute safety timeout.
 
-``gpu`` is the real experiment.
-``mock`` is for quick experiments.
-``runtime`` is for debugging the simulation.
-Client CPUs scale with fleet size (1 per robot process, capped at Modal's 16); LIBERO clients also get 3 GiB per CPU.
+## Single cases
 
-Two entrypoints, same modes:
-- **`run.py`** — one case (one fleet, one scheduler).
-- **`sweep.py`** — takes the product of a server config dir and a client config dir
-  over `CaseRunner.run.map`. `runtime` is rejected here: a sweep with no server has
-  no scheduler to sweep.
-
-## Single cases — `run.py`
+`run.py` launches one fleet against one scheduler:
 
 ```bash
-# mock policy + mock envs, all CPU. The cheap smoke test.
+# Cheap end-to-end CPU smoke test.
 uv run modal run scripts/modal/run.py --mode mock
 
-# real policy on an L40S driving LIBERO on a T4 (loads a checkpoint; ~10 min).
-uv run modal run scripts/modal/run.py --mode gpu --client-config <experiment.json>
+# Real policy on an L40S driving LIBERO on a T4.
+uv run modal run scripts/modal/run.py \
+  --mode gpu \
+  --server-config configs/server/libero.json \
+  --client-config configs/client/libero/short.json
 
-# LIBERO sim, no server, to debug the runtime.
-uv run modal run scripts/modal/run.py --mode runtime --client-config <experiment.json>
+# LIBERO without a policy server.
+uv run modal run scripts/modal/run.py \
+  --mode runtime \
+  --client-config configs/client/libero/short.json
 ```
 
-`--client-config` is an `evaluation.types.ExperimentConfig` (a `scripts.run.Args`
-payload is also accepted); `--server-config` is a `scripts.serve.Args`, defaulting
-to a single-batch π0.5 server. Outputs download to `--output-dir` (default `runs/`).
+`--client-config` accepts an `evaluation.types.ExperimentConfig` (an already
+wrapped `scripts.run.Args` payload also works). `--server-config` accepts a
+`scripts.serve.Args`. Outputs download beneath `--output-dir`, which defaults to
+`runs/`.
 
-## Scheduler sweep — `sweep.py`
+## Scheduler sweeps
 
-The sweep entrypoint imports `serve`, so launching it locally needs the eval + web
-deps once:
-
-```bash
-uv sync --extra evaluation --extra serving-web
-```
-
-A sweep is a **product of configs**, so it has no scheduler/alpha/batch flags —
-those axes are decided when the configs are generated. Generate a tree first:
+The normal sweep is the product `server configs x client configs x seeds`.
+Generate server/fleet axes first; the sweep deliberately does not reinterpret
+scheduler, alpha, or batch-size filenames:
 
 ```bash
 uv run python scripts/gen_configs.py \
@@ -67,58 +58,119 @@ uv run python scripts/gen_configs.py \
   --env mock --server-env libero \
   --schedulers greedy-deadline lookahead-actions \
   --fleet-sizes 2 4 --shapes one_fast
-```
 
-then sweep it:
-
-```bash
 uv run modal run scripts/modal/sweep.py \
   --mode mock \
   --server-config configs/gen/smoke/server \
   --client-config configs/gen/smoke/client \
   --seeds 7 \
-  --output-dir experiments/sweeps/smoke \
-  --stream-logs
+  --max-concurrent-cases 100 \
+  --output-dir experiments/sweeps/smoke
 ```
 
-Both config flags take a single `.json` file or a directory of them (recursively);
-cases are `server × client × seeds`. Seed stays a sweep flag because it lands on
-both sides of the product. Writes `sweep_results_<stamp>.csv` and downloaded
-artifacts under `--output-dir`, then prints the `plot_sweep.py` command.
+Both config flags accept one `.json` file or a directory, searched recursively.
+Seed remains a sweep flag because it is copied onto both server and client
+configs. A stable `--stamp` makes a rerun use the same run root.
 
-`gen_configs.py` collapses variants a scheduler would ignore — `--alphas 0 0.5 1`
-yields three `dynamic-action` configs but only one `greedy-deadline`, because
-`gen_configs.SCHEDULER_AXES` says `alpha` never reaches it. That is why the
-sweeper can stay a dumb product.
+### Five-minute LIBERO grid
 
-### Config schemas
+The committed `configs/client/sim_sweep` tree contains homogeneous, one-fast,
+and half-fast/half-slow fleets at 2, 4, 6, 8, and 10 robots. They run for five
+minutes and use `task_subset_size=2`, so seeds 1, 2, and 3 select the same
+LIBERO-10 task pairs as the paper evaluation.
 
-> **The hand-written files under `configs/` are still the pre-refactor schema and
-> will fail validation.** Use `gen_configs.py` output (`configs/gen/…`) instead;
-> the generated shapes are below.
+Generate the server side, then combine it with those clients:
+
+```bash
+uv run python scripts/gen_configs.py \
+  --output-dir configs/gen/libero_mbs3 \
+  --env libero \
+  --schedulers round-robin max-batch lookahead-actions \
+  --max-batch-sizes 3
+
+uv run modal run scripts/modal/sweep.py \
+  --mode gpu \
+  --server-config configs/gen/libero_mbs3/server \
+  --client-config configs/client/sim_sweep \
+  --seeds 1,2,3 \
+  --action-horizon-multiplier 1,3,5 \
+  --server-pool-size 5 \
+  --server-start-timeout-minutes 60 \
+  --stamp libero_5min_paper \
+  --output-dir experiments/sweeps/libero_5min
+```
+
+The compatibility `--action-horizon-multiplier` axis applies only to
+`lookahead-actions`. For each multiplier, the sweep copies the client config and
+scales `Robot.weight` for robots on that fleet's shortest execution horizon;
+other robots retain their configured weight. Baseline schedulers still run once
+per client and seed. Thus the example creates 225 cases: 90 baseline cases plus
+135 lookahead cases.
+
+### Persistent GPU server pools
+
+GPU sweeps group cases by settings that require a server restart, including the
+model/checkpoint, seed, max batch size, sampling steps, and boot-only parameters.
+They then balance each compatible group over persistent-server shards. An L40S
+loads its policy once, runs one T4 client at a time, and reconfigures the
+scheduler between clients. `--server-pool-size` is an elastic upper bound (at
+most 6), not an all-workers-ready barrier: each allocated L40S starts its shard
+while other shards remain queued.
+
+A client is launched only after its lane answers `/metadata`. Before it
+connects, `/reset` establishes a clean run boundary and swaps the scheduler.
+The next case waits for the current client to exit. Completed cases are
+fenced again, given their own slice of the pooled server telemetry, and have all
+plots regenerated before they are checkpointed to the artifacts volume. Replaying
+a preempted shard with the same stamp skips successful cases. A failed client or
+artifact finalization forces a clean server restart before that lane continues.
+
+`--server-start-timeout-minutes` measures model/server startup after an L40S is
+allocated; time in Modal's GPU queue does not consume it.
+`--max-concurrent-cases` applies only to CPU mock sweeps. More pool lanes improve
+throughput but split a seed's policy-RNG stream across servers; use one lane per
+cold seed group when exact persistent-server RNG ordering is more important.
+
+The sweep writes `cases_<stamp>.csv`, `sweep_results_<stamp>.csv`, and downloaded
+artifacts under `--output-dir/<stamp>`. GPU sweeps print the corresponding
+`scripts/visualization/plot_libero_sweep.py` command, which validates the cases
+and writes only the aligned fast/slow tier breakdown. Mock sweeps print the
+generic `scripts/visualization/plot_sweep.py` command.
+
+## Config schemas
+
+Generated files use the current nested server schema:
 
 ```jsonc
-// server config  ->  scripts/serve.py Args
-// serving knobs live under `server`; in mock mode `policy` is overwritten with the mock.
-{"model": "pi05", "env": "libero", "port": 8080,
- "server": {"max_batch_size": 5,
-            "scheduler": {"scheduling_algorithm": "lookahead-actions", "alpha": 1.0},
-            "engine": {"num_steps": 10}}}
+// scripts.serve.Args
+{
+  "model": "pi05",
+  "env": "libero",
+  "port": 8080,
+  "server": {
+    "max_batch_size": 3,
+    "scheduler": {"scheduling_algorithm": "lookahead-actions", "alpha": 1.0},
+    "engine": {"num_steps": 10}
+  }
+}
 
-// client config  ->  evaluation.types.ExperimentConfig
-// robots is a list (len = fleet size); LIBERO assigns distinct tasks from its suite.
-{"environment": {"kind": "libero", "task_suite_name": "libero_10"},
- "seed": 7, "time_limit": 60.0, "robots": [{}, {}]}
+// evaluation.types.ExperimentConfig
+{
+  "environment": {"kind": "libero", "task_suite_name": "libero_10"},
+  "seed": 7,
+  "time_limit": 60.0,
+  "robots": [{"weight": 1.0}, {"weight": 1.0}]
+}
 ```
+
+Prefer `scripts/gen_configs.py` over older hand-written experiment trees; many
+legacy files under `configs/` still use the pre-refactor schema.
 
 ## LIBERO source modes
 
-The default image build clones the public LIBERO fork at the revision pinned in
-`images.py`, so a normal Modal user does **not** need to initialize
-`third_party/libero` — a fresh clone plus `uv sync --extra dev` is enough. The
-clone and its simulator assets are baked into a cached image layer.
-
-To test edits to the local LIBERO submodule instead:
+The default image clones the public LIBERO fork at the revision pinned in
+`images.py`, so a normal Modal user does not need the local submodule. To test
+edits to the local LIBERO checkout instead:
 
 ```bash
 git submodule update --init third_party/libero
@@ -130,16 +182,11 @@ When advancing LIBERO, update both the `third_party/libero` gitlink and
 
 ## Gotchas
 
-- **Only JSON / primitives cross the Modal boundary.** Never pass a pydantic
-  `serve.Args` (or anything holding one) into a `@app.method` — the bare `serve`
-  module isn't importable on worker containers, so Modal raises
-  `DeserializationError`. `Case` stays local; `Case.payload()` flattens it.
-- **Module invocation, not file paths.** Workers run `-m scripts.serve` and
-  `-m scripts.run` — the module form keeps `/app` leading `sys.path` so `src/utils.py`
-  wins over the shadowing `scripts/utils.py`.
-- **First run builds images** (torch/JAX/EGL) and is slow; later runs reuse the cache.
-  Mock CPU runs are ~1–3 min after that; a real-policy L40S server adds checkpoint
-  load + JAX compile (~10 min).
-- **`serve.py` is separate** — a standalone long-lived GPU server (its own
-  `armory-serve` app, GPU memory snapshotting) you attach to by hand. It is not one
-  of the three modes and does not share their launch path.
+- Only JSON and primitive values cross the Modal boundary. Do not pass pydantic
+  `serve.Args` objects to a Modal method.
+- Workers invoke `scripts/serve.py` and `scripts/run.py` directly, matching the
+  local and Slurm entrypoints.
+- The first image build and checkpoint load are slow. Cached mock runs typically
+  finish in a few minutes; a cold real-policy server can take about ten minutes.
+- `scripts/modal/serve.py` is a separate long-lived, memory-snapshotted service
+  for manual attachment. It is not one of the sweep workers.

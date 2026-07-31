@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, fields
-from typing import Any, NamedTuple, TypeAlias
+from typing import Any, Literal, NamedTuple, TypeAlias
 
 import numpy as np
 
@@ -104,6 +104,37 @@ class Reconfigure:
     """
 
     config: ServerConfig
+
+
+@dataclass(frozen=True, slots=True)
+class PrepareScheduler:
+    """Start an acknowledged, between-run scheduler transition."""
+
+    operation_id: str
+    config: ServerConfig
+
+
+@dataclass(frozen=True, slots=True)
+class PrepareGpu:
+    """GPU queue barrier inserted after all work from the previous run."""
+
+    operation_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class GpuPrepared:
+    """GPU→scheduler barrier acknowledgment, ordered after old completions."""
+
+    operation_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class PrepareAck:
+    """Worker acknowledgment returned to the HTTP process."""
+
+    operation_id: str
+    worker: Literal["scheduler", "gpu", "router"]
+    error: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

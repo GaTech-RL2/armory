@@ -10,7 +10,7 @@ from multiprocessing.queues import Queue
 from multiprocessing.synchronize import Barrier
 
 from pydantic import model_validator
-from scripts.utils import JsonArgs
+from utils import JsonArgs
 
 from armory.serving.protocol import SchedulerConfig
 from armory.utils import seed_everything
@@ -212,8 +212,7 @@ def main(args: Args) -> None:
     try:
         if args.agent == AgentType.POLICY:
             control_client = ServerControlClient(host=args.host, port=args.port)
-            control_client.reconfigure_server(args.scheduler_config)
-            control_client.reset_server()
+            control_client.reset_server(args.scheduler_config)
 
         args.to_json(args.output_dir / "experiment_args.json")
 

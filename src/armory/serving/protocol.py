@@ -3,23 +3,30 @@ import pathlib
 from dataclasses import asdict, dataclass, fields
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 
 class SchedulerConfig(BaseModel):
     """Scheduler configuration shared between server boot and client reconfigure.
 
     The server consumes it at startup (scripts/serve.py) and accepts it via
-    POST /reconfigure; clients send it to override scheduling per run.
+    POST /reconfigure or POST /reset; clients send it per run.
     """
 
+    model_config = ConfigDict(extra="forbid")
+
     scheduling_algorithm: str = "greedy-deadline"
-    # Server-startup-only: POST /reconfigure preserves the boot-time alpha.
+    # POST /reconfigure preserves the current alpha; acknowledged POST /reset
+    # may change it between runs.
     alpha: float = 1.0
 
     def to_reconfigure_body(self) -> dict:
-        """JSON body for POST /reconfigure (alpha is boot-only, not sent)."""
+        """JSON body for POST /reconfigure (alpha is preserved, not sent)."""
         return {"scheduling_algorithm": self.scheduling_algorithm}
+
+    def to_reset_body(self) -> dict:
+        """JSON body for the acknowledged POST /reset run boundary."""
+        return {**self.to_reconfigure_body(), "alpha": float(self.alpha)}
 
 
 @dataclass

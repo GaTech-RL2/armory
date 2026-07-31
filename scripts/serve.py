@@ -7,7 +7,7 @@ import socket
 from dataclasses import field
 from typing import Literal
 
-from scripts.utils import JsonArgs
+from utils import JsonArgs
 
 from armory.backends.registry import resolve_policy
 from armory.backends.types import EnvMode, ModelFamily
@@ -23,17 +23,21 @@ class Checkpoint:
 
     config: str
     dir: str
+    type: Literal["checkpoint"] = "checkpoint"
 
 
 @dataclasses.dataclass
 class Default:
     """Use the default checkpoint for the given --env."""
 
+    type: Literal["default"] = "default"
+
 
 @dataclasses.dataclass
 class Mock:
     """Use a lightweight mock policy that does not load weights or use a GPU."""
 
+    type: Literal["mock"] = "mock"
     action_horizon: int = 50
     action_dim: int = 14
     model: str = "pi05"

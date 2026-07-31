@@ -50,12 +50,27 @@ class ServerControlClient:
                 logger.info("Waiting for server to be ready (%s); retrying in 5s...", e)
                 time.sleep(5.0)
 
-    def reset_server(self) -> None:
-        try:
-            requests.post(f"{self._http_base}/reset", timeout=5.0)
-            logger.info("Reset server metrics")
-        except Exception as e:
-            logger.warning(f"Could not reset server metrics: {e}")
+    def reset_server(
+        self,
+        config: SchedulerConfig | None = None,
+        *,
+        active_session_timeout_s: float = 30.0,
+    ) -> None:
+        """Atomically clear run state and optionally apply a scheduler config."""
+        deadline = time.monotonic() + active_session_timeout_s
+        body = config.to_reset_body() if config is not None else {}
+        while True:
+            resp = requests.post(
+                f"{self._http_base}/reset",
+                json=body,
+                timeout=75.0,
+            )
+            if resp.ok:
+                return
+            if resp.status_code != 409 or time.monotonic() >= deadline:
+                raise RuntimeError(f"POST /reset {resp.status_code}: {resp.text}")
+            logger.info("Waiting for robot sessions to disconnect before reset")
+            time.sleep(0.25)
 
     def reconfigure_server(self, config: SchedulerConfig) -> None:
         """Push per-run scheduler config to the server via POST /reconfigure."""
