@@ -114,7 +114,7 @@ class IncrementalSearch:
         self.best_objective: float = -float("inf")
         self.best_schedule: list[tuple[RobotID, ...]] = []
         self.nodes_visited = 0
-        self.all_evaluated: list[dict] = []
+        self.frontier_pushes = 0
         # Per-op cumulative timings inside _expand (seconds): twin clone,
         # queue_batch, fast_forward, evaluate. Read by caller for diagnostics.
         self.op_time: dict[str, float] = {
@@ -122,6 +122,7 @@ class IncrementalSearch:
             "queue": 0.0,
             "fastforward": 0.0,
             "evaluate": 0.0,
+            "expand": 0.0,
         }
         self.max_node_time: float = 0.0
 
@@ -207,7 +208,9 @@ class IncrementalSearch:
         gpu_end_time: float,
         parent_node: Mirror,
     ):
+        t_start = time.perf_counter()
         node = parent_node.get_twin()
+        t_twin = time.perf_counter()
         if isinstance(queued_batch, Idle):
             next_time = gpu_end_time + queued_batch.duration
             node.queue_idle(
@@ -226,17 +229,29 @@ class IncrementalSearch:
                 fast_forward=False,
                 dispatch_time=gpu_end_time,
             )
+        t_queue = time.perf_counter()
         schedule = parent_schedule + (queued_batch,)
         node.fast_forward(next_time)
+        t_fastforward = time.perf_counter()
 
         self._evaluate(schedule, next_time, node)
+        t_evaluate = time.perf_counter()
 
         self.nodes_visited += 1
-        if len(schedule) == self.max_depth:
-            return
+        if len(schedule) < self.max_depth:
+            for batch in self._candidate_actions(
+                node, allow_idle=not isinstance(queued_batch, Idle)
+            ):
+                self.frontier.append(SearchNode(schedule, batch, next_time, node))
+                self.frontier_pushes += 1
 
-        for batch in self._candidate_actions(node, allow_idle=not isinstance(queued_batch, Idle)):
-            self.frontier.append(SearchNode(schedule, batch, next_time, node))
+        t_end = time.perf_counter()
+        self.op_time["twin"] += t_twin - t_start
+        self.op_time["queue"] += t_queue - t_twin
+        self.op_time["fastforward"] += t_fastforward - t_queue
+        self.op_time["evaluate"] += t_evaluate - t_fastforward
+        self.op_time["expand"] += t_end - t_evaluate
+        self.max_node_time = max(self.max_node_time, t_end - t_start)
 
     def _evaluate(self, schedule: tuple[Batch, ...], gpu_end_time: float, node: Mirror) -> None:
         gpu_time = gpu_end_time - self.start_time
@@ -333,9 +348,11 @@ class LookaheadActionsScheduler(RequestScheduler):
             "next_server_available": next_avail,
             "in_flight": in_flight,
             "dispatch_budget": dispatch_budget,
-            "mirror_state": self.mirror.to_dict(),
+            "n_robots": len(self.mirror.robots),
             "phases": phases,
         }
+        if DEBUG_MODE:
+            notes["mirror_state"] = self.mirror.to_dict()
 
         logger.debug(
             "lookahead stage=search_init max_batch_size=%d max_depth=%d",
@@ -375,13 +392,19 @@ class LookaheadActionsScheduler(RequestScheduler):
             {
                 "search_duration_s": search_duration,
                 "search_done": search.is_done(),
+                "search_iters": search_iters,
                 "search_nodes_visited": search.nodes_visited,
+                "search_depth_reached": search.search_level,
+                "search_frontier_pushes": search.frontier_pushes,
+                "search_frontier_remaining": len(search.frontier),
+                "search_op_time_s": search.op_time,
+                "search_max_node_time_s": search.max_node_time,
+                "step_durations_s": step_durations,
                 "best_objective": (
                     None if search.best_objective == -float("inf") else search.best_objective
                 ),
                 "best_schedule_depth": len(search.best_schedule),
                 "best_schedule": [_serialize_action(b) for b in search.best_schedule],
-                "all_evaluated": search.all_evaluated,
             }
         )
 
