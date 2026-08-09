@@ -1,0 +1,172 @@
+{
+    "environment": {
+        "kind": "libero",
+        "task_suite_name": "libero_10",
+        "max_steps_per_episode": 300,
+        "task_seed": null
+    },
+    "robots": [
+        {
+            "execution_horizon": {
+                "min": 1,
+                "max": 6
+            },
+            "control_hz": 20,
+            "observation_latency": {
+                "median": 0.0,
+                "sigma": 0.0
+            },
+            "action_latency": {
+                "median": 0.0,
+                "sigma": 0.0
+            },
+            "weight": 5.0
+        },
+        {
+            "execution_horizon": {
+                "min": 1,
+                "max": 6
+            },
+            "control_hz": 20,
+            "observation_latency": {
+                "median": 0.0,
+                "sigma": 0.0
+            },
+            "action_latency": {
+                "median": 0.0,
+                "sigma": 0.0
+            },
+            "weight": 5.0
+        },
+        {
+            "execution_horizon": {
+                "min": 1,
+                "max": 6
+            },
+            "control_hz": 20,
+            "observation_latency": {
+                "median": 0.0,
+                "sigma": 0.0
+            },
+            "action_latency": {
+                "median": 0.0,
+                "sigma": 0.0
+            },
+            "weight": 5.0
+        },
+        {
+            "execution_horizon": {
+                "min": 1,
+                "max": 6
+            },
+            "control_hz": 20,
+            "observation_latency": {
+                "median": 0.0,
+                "sigma": 0.0
+            },
+            "action_latency": {
+                "median": 0.0,
+                "sigma": 0.0
+            },
+            "weight": 5.0
+        },
+        {
+            "execution_horizon": {
+                "min": 1,
+                "max": 6
+            },
+            "control_hz": 20,
+            "observation_latency": {
+                "median": 0.0,
+                "sigma": 0.0
+            },
+            "action_latency": {
+                "median": 0.0,
+                "sigma": 0.0
+            },
+            "weight": 5.0
+        },
+        {
+            "execution_horizon": {
+                "min": 1,
+                "max": 6
+            },
+            "control_hz": 20,
+            "observation_latency": {
+                "median": 0.0,
+                "sigma": 0.0
+            },
+            "action_latency": {
+                "median": 0.0,
+                "sigma": 0.0
+            },
+            "weight": 5.0
+        },
+        {
+            "execution_horizon": {
+                "min": 1,
+                "max": 6
+            },
+            "control_hz": 20,
+            "observation_latency": {
+                "median": 0.0,
+                "sigma": 0.0
+            },
+            "action_latency": {
+                "median": 0.0,
+                "sigma": 0.0
+            },
+            "weight": 5.0
+        },
+        {
+            "execution_horizon": {
+                "min": 1,
+                "max": 6
+            },
+            "control_hz": 20,
+            "observation_latency": {
+                "median": 0.0,
+                "sigma": 0.0
+            },
+            "action_latency": {
+                "median": 0.0,
+                "sigma": 0.0
+            },
+            "weight": 5.0
+        },
+        {
+            "execution_horizon": {
+                "min": 1,
+                "max": 6
+            },
+            "control_hz": 20,
+            "observation_latency": {
+                "median": 0.0,
+                "sigma": 0.0
+            },
+            "action_latency": {
+                "median": 0.0,
+                "sigma": 0.0
+            },
+            "weight": 5.0
+        },
+        {
+            "execution_horizon": {
+                "min": 1,
+                "max": 6
+            },
+            "control_hz": 20,
+            "observation_latency": {
+                "median": 0.0,
+                "sigma": 0.0
+            },
+            "action_latency": {
+                "median": 0.0,
+                "sigma": 0.0
+            },
+            "weight": 5.0
+        }
+    ],
+    "time_limit": 120.0,
+    "seed": 7
+}

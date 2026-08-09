@@ -77,6 +77,8 @@ class Args:
     shapes: tuple[str, ...] = ("hom", "half_fast_half_slow", "one_fast")
     fast_horizon: int = 6
     slow_horizon: int = 10
+    fast_weight: float = 5.0
+    slow_weight: float = 1.0
     min_horizon: int = 1
     control_hz: int = 20
     time_limit: float = 120.0
@@ -152,6 +154,7 @@ def _client_configs(args: Args) -> list[tuple[pathlib.Path, ExperimentConfig]]:
             Robot(
                 execution_horizon=ExecutionHorizon(min=args.min_horizon, max=horizon),
                 control_hz=args.control_hz,
+                weight=args.fast_weight if horizon == args.fast_horizon else args.slow_weight,
             )
             for horizon in horizons
         ]
