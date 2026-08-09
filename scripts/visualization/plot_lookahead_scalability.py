@@ -64,6 +64,7 @@ def summarize(df: pd.DataFrame) -> pd.DataFrame:
     summary = grouped.agg(
         ticks=("nodes", "size"),
         nodes_median=("nodes", "median"),
+        nodes_max=("nodes", "max"),
         us_per_node_median=("us_per_node", "median"),
         us_per_node_p95=("us_per_node", lambda s: s.quantile(0.95)),
         max_node_us=("max_node_us", "max"),
@@ -90,6 +91,9 @@ def plot(df: pd.DataFrame, summary: pd.DataFrame, out_dir: pathlib.Path) -> None
             rows["num_robots"], rows["us_per_node_median"], rows["us_per_node_p95"], alpha=0.15
         )
         axes[1].plot(rows["num_robots"], rows["nodes_median"], marker="o", label=shape)
+        axes[1].fill_between(
+            rows["num_robots"], rows["nodes_median"], rows["nodes_max"], alpha=0.15
+        )
         axes[2].plot(rows["num_robots"], rows["search_ms_median"], marker="o", label=shape)
         axes[2].plot(
             rows["num_robots"],
@@ -99,7 +103,7 @@ def plot(df: pd.DataFrame, summary: pd.DataFrame, out_dir: pathlib.Path) -> None
             label=f"{shape} slack",
         )
     axes[0].set(xlabel="robots", ylabel="us / node", title="Per-node search cost (median, p95 band)")
-    axes[1].set(xlabel="robots", ylabel="nodes", title="Nodes visited per tick (slack-bounded)")
+    axes[1].set(xlabel="robots", ylabel="nodes", title="Nodes visited per tick (median, max band)")
     axes[2].set(xlabel="robots", ylabel="ms", title="Search time vs available slack")
     for ax in axes:
         ax.legend()
@@ -143,7 +147,9 @@ def main() -> None:
 
     out_dir = args.out_dir or args.run_dir / "plots"
     summary = summarize(df)
-    print(summary.to_string(index=False, float_format=lambda v: f"{v:.2f}"))
+    print(
+        summary.set_index(["shape", "num_robots"]).T.to_string(float_format=lambda v: f"{v:.2f}")
+    )
 
     out_dir.mkdir(parents=True, exist_ok=True)
     df.to_csv(out_dir / "lookahead_ticks.csv", index=False)
