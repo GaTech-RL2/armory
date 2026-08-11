@@ -140,7 +140,7 @@ class OpenPiPolicyAdapter:
                     [obs["observation/wrist_image"] for obs in observations]
                 ),
                 "prompt": np.stack([obs["prompt"] for obs in observations]),
-            }
+            }, None
 
         # Apply transform to each observation independently (tokenization, image parsing etc.)
         transformed = [
@@ -166,10 +166,11 @@ class OpenPiPolicyAdapter:
                 batched,
             )
 
-        return _model.Observation.from_dict(batched)
+        prev_actions = batched.pop("actions", None)
+        return _model.Observation.from_dict(batched), prev_actions
 
     def _infer_batch_group(
-        self, requests: Sequence[SlotData], *, use_rtc: bool
+        self, requests: Sequence[SlotData], *, infer_type: InferType
     ) -> list[PolicyResult]:
         """Run a homogeneous sub-batch (all RTC or all non-RTC) in a single GPU call."""
         batch_size = len(requests)
@@ -190,7 +191,13 @@ class OpenPiPolicyAdapter:
                     if req.noise is not None:
                         noise_to_use = noise_to_use.at[i].set(req.noise)
 
-        observation = self.create_batch_obs([_rename_keys(req.observation) for req in requests])
+        obs_dicts = [_rename_keys(req.observation) for req in requests]
+        if infer_type != InferType.SYNC:
+            obs_dicts = [
+                {**obs, "actions": np.array(req.params.prev_action)}
+                for obs, req in zip(obs_dicts, requests, strict=True)
+            ]
+        observation, prev_actions = self.create_batch_obs(obs_dicts)
 
         if self._is_triton_optimized:
             sample_kwargs = dict(self._sample_kwargs)
@@ -206,7 +213,7 @@ class OpenPiPolicyAdapter:
                 result["noise"] = (
                     noise_np[i] if (noise_np is not None and noise_np.ndim == 3) else noise_np
                 )
-                result["rtc_prev_actions"] = raw_actions[i]
+                result["rtc_prev_actions"] = result["actions"]
                 results.append(result)
             return results
 
@@ -214,9 +221,8 @@ class OpenPiPolicyAdapter:
         if noise_to_use is not None:
             sample_kwargs["noise"] = noise_to_use
 
-        if use_rtc:
+        if infer_type != InferType.SYNC:
             rtc_params = [req.params for req in requests]
-            prev_actions = np.stack([np.asarray(p.prev_action) for p in rtc_params], axis=0)
             s_values = np.asarray([p.s_param for p in rtc_params], dtype=np.int32)
             d_values = np.asarray([p.d_param for p in rtc_params], dtype=np.int32)
             eh_values = np.asarray([req.max_execution_horizon for req in requests], dtype=np.int32)
@@ -227,8 +233,11 @@ class OpenPiPolicyAdapter:
                 d_values.tolist(),
                 eh_values.tolist(),
             )
-            sample_kwargs["use_rtc"] = True
-            sample_kwargs["prev_action"] = jnp.asarray(prev_actions)
+            if infer_type == InferType.TRAIN_TIME_RTC:
+                sample_kwargs["use_train_rtc"] = True
+            else:
+                sample_kwargs["use_rtc"] = True
+            sample_kwargs["prev_action"] = prev_actions
             sample_kwargs["s"] = jnp.asarray(s_values)
             sample_kwargs["d"] = jnp.asarray(d_values)
             sample_kwargs["execution_horizon"] = jnp.asarray(eh_values)
@@ -251,7 +260,7 @@ class OpenPiPolicyAdapter:
             result["noise"] = (
                 noise_np[i] if (noise_np is not None and noise_np.ndim == 3) else noise_np
             )
-            result["rtc_prev_actions"] = raw_actions[i]
+            result["rtc_prev_actions"] = result["actions"]
             results.append(result)
 
         return results
@@ -266,25 +275,23 @@ class OpenPiPolicyAdapter:
             return []
 
         results: list[PolicyResult | None] = [None] * len(requests)
-        grouped: dict[bool, list[int]] = {False: [], True: []}
+        grouped: dict[InferType, list[int]] = {}
 
         for i, req in enumerate(requests):
             can_rtc = (
                 not self._is_pytorch_model
                 and not self._is_triton_optimized
-                and req.infer_type == InferType.INFERENCE_TIME_RTC
+                and req.infer_type in (InferType.INFERENCE_TIME_RTC, InferType.TRAIN_TIME_RTC)
                 and isinstance(req.params, RTCParams)
             )
             logger.debug(
                 f"can_rtc: {can_rtc}, pytorch_model: {self._is_pytorch_model}, triton_optimized: {self._is_triton_optimized}, infer_type: {req.infer_type}, params: {req.params}"
             )
-            grouped[can_rtc].append(i)
+            grouped.setdefault(req.infer_type if can_rtc else InferType.SYNC, []).append(i)
 
-        for use_rtc, indices in grouped.items():
-            if not indices:
-                continue
+        for infer_type, indices in grouped.items():
             sub_requests = [requests[i] for i in indices]
-            sub_results = self._infer_batch_group(sub_requests, use_rtc=use_rtc)
+            sub_results = self._infer_batch_group(sub_requests, infer_type=infer_type)
             for i, result in zip(indices, sub_results, strict=True):
                 results[i] = result
 
@@ -294,30 +301,28 @@ class OpenPiPolicyAdapter:
     def make_infer_request(self) -> SlotData:
         return warmup_request(self._make_example_fn())
 
-    def warmup(self, max_batch_size: int) -> None:
-        """Warm up both SYNC and RTC paths to trigger JAX JIT compilation."""
+    def warmup(self, max_batch_size: int, infer_type: InferType) -> None:
         example_obs = self._make_example_fn()
-        warmup_requests = [warmup_request(example_obs)]
+        for batch_size in range(1, max_batch_size + 1):
+            logger.info("Warming up %s batch_size=%d", InferType.SYNC, batch_size)
+            result = self.infer_batch([warmup_request(example_obs)] * batch_size)
 
-        # Add RTC warmup if the model supports it
-        if not self._is_pytorch_model and not self._is_triton_optimized:
-            example_actions = (
-                np.asarray(self._model.make_example_actions())
-                if hasattr(self._model, "make_example_actions")
-                else np.zeros((8, 7), dtype=np.float32)
+        if (
+            infer_type != InferType.SYNC
+            and not self._is_pytorch_model
+            and not self._is_triton_optimized
+        ):
+            req = warmup_request(
+                example_obs,
+                infer_type=infer_type,
+                params=RTCParams(
+                    prev_action=np.zeros_like(result[0]["actions"]), s_param=5, d_param=3
+                ),
             )
-            warmup_requests.append(
-                warmup_request(
-                    example_obs,
-                    infer_type=InferType.INFERENCE_TIME_RTC,
-                    params=RTCParams(prev_action=example_actions, s_param=5, d_param=3),
-                )
-            )
-
-        for req in warmup_requests:
             for batch_size in range(1, max_batch_size + 1):
-                logger.info("Warming up %s batch_size=%d", req.infer_type, batch_size)
+                logger.info("Warming up %s batch_size=%d", infer_type, batch_size)
                 result = self.infer_batch([req] * batch_size)
+
         logger.info("Warmup complete; output shape: %s", result[0]["actions"].shape)
 
     @property

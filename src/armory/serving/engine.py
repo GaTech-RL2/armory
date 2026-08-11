@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import multiprocessing as mp
 import pathlib
 import signal
@@ -79,7 +80,7 @@ class GpuWorker:
         logger.info("GPU worker starting")
 
         policy = self.policy_factory()
-        policy.warmup(self.config.max_batch_size)
+        policy.warmup(self.config.max_batch_size, self.config.engine.infer_type)
 
         ctx = zmq.Context()
 
@@ -290,17 +291,19 @@ class GpuWorker:
 
     def _make_params(self, slot_data: SlotData, batch_size: int) -> RTCParams | None:
         if (
-            slot_data.infer_type == InferType.INFERENCE_TIME_RTC
+            slot_data.infer_type in (InferType.INFERENCE_TIME_RTC, InferType.TRAIN_TIME_RTC)
             and slot_data.robot_id in self._last_served_action_index
         ):
+            prev_action = self._prev_actions[slot_data.robot_id]
             s = slot_data.action_index_start - self._last_served_action_index[slot_data.robot_id]
-            d = (
+            if s >= len(prev_action):
+                return None
+            d = math.ceil(
                 self._latency_tracker.total_latency(slot_data.robot_id, batch_size)
                 * slot_data.control_hz
             )
-            return RTCParams(
-                prev_action=self._prev_actions[slot_data.robot_id], s_param=s, d_param=d
-            )
+            d = min(d, len(prev_action) - s)
+            return RTCParams(prev_action=prev_action, s_param=s, d_param=d)
         return None
 
     def _update_state(
