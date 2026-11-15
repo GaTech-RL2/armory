@@ -292,7 +292,7 @@ class LookaheadActionsScheduler(RequestScheduler):
         *,
         max_depth: int = 1,
         max_in_flight: int = 1,
-        step_budget_nodes: int = 8,
+        step_budget_nodes: int = 100,
         scheduling_buffer: float = 0.05,
         idle_durations: tuple[float, ...] = DEFAULT_IDLE_DURATIONS,
     ) -> None:

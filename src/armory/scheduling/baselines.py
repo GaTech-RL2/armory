@@ -17,12 +17,12 @@ class MaxBatchScheduler(RequestScheduler):
     def get_next_batches(
         self, candidates: list[SlotRequest]
     ) -> tuple[list[list[SlotRequest]], dict[str, Any]]:
-        if self.mirror.in_flight_batches_count > 0:
+        if self.in_flight_count > 0:
             return [], {"reason": "server_busy"}
         if not candidates:
             return [], {"reason": "no_candidates"}
 
-        deadlines = self.mirror.deadlines()
+        deadlines = self.deadlines()
         ordered = sorted(candidates, key=lambda r: deadlines[r.robot_id])
         batch = ordered[: self._max_batch_size]
         notes = {
@@ -39,12 +39,12 @@ class GreedyDeadlineScheduler(RequestScheduler):
     def get_next_batches(
         self, candidates: list[SlotRequest]
     ) -> tuple[list[list[SlotRequest]], dict[str, Any]]:
-        if self.mirror.in_flight_batches_count > 0:
+        if self.in_flight_count > 0:
             return [], {"reason": "server_busy"}
         if not candidates:
             return [], {"reason": "no_candidates"}
 
-        deadlines = self.mirror.deadlines()
+        deadlines = self.deadlines()
         candidates_and_infer_deadlines = sorted(
             [
                 (
@@ -107,7 +107,7 @@ class RoundRobinScheduler(RequestScheduler):
     def get_next_batches(
         self, candidates: list[SlotRequest]
     ) -> tuple[list[list[SlotRequest]], dict[str, Any]]:
-        if self.mirror.in_flight_batches_count > 0:
+        if self.in_flight_count > 0:
             return [], {"reason": "server_busy"}
 
         candidate_by_robot = {req.robot_id: req for req in candidates}
@@ -168,7 +168,7 @@ class StarvationScheduler(RequestScheduler):
     def get_next_batches(
         self, candidates: list[SlotRequest]
     ) -> tuple[list[list[SlotRequest]], dict[str, Any]]:
-        if self.mirror.in_flight_batches_count > 0:
+        if self.in_flight_count > 0:
             return [], {"reason": "server_busy"}
         if not candidates:
             return [], {"reason": "no_candidates"}
@@ -185,7 +185,7 @@ class StarvationScheduler(RequestScheduler):
                 "min_observation_step_diff": self._min_observation_step_diff,
             }
 
-        deadlines = self.mirror.deadlines()
+        deadlines = self.deadlines()
         ordered = sorted(filtered, key=lambda r: deadlines[r.robot_id])
         batch = ordered[: self._max_batch_size]
         for req in batch:
@@ -214,7 +214,7 @@ class RandomBatchScheduler(RequestScheduler):
     def get_next_batches(
         self, candidates: list[SlotRequest]
     ) -> tuple[list[list[SlotRequest]], dict[str, Any]]:
-        if self.mirror.in_flight_batches_count > 0:
+        if self.in_flight_count > 0:
             return [], {"reason": "server_busy"}
         if not candidates:
             return [], {"reason": "no_candidates"}

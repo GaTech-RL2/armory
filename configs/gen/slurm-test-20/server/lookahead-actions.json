@@ -1,0 +1,20 @@
+{
+    "env": "libero",
+    "model": "pi05",
+    "policy": {},
+    "server": {
+        "max_batch_size": 5,
+        "scheduler": {
+            "scheduling_algorithm": "lookahead-actions",
+            "alpha": 1.0
+        },
+        "engine": {
+            "num_steps": 10
+        },
+        "output_dir": "output/serve"
+    },
+    "port": 8080,
+    "seed": 7,
+    "log_level": "INFO",
+    "log_dir": "logs/server"
+}

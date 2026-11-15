@@ -44,9 +44,11 @@ def collect_run(run_root: pathlib.Path, *, plots: bool = True) -> pathlib.Path:
     write_rows(out, rows)
     if plots:
         sys.path.insert(0, str(REPO_ROOT / "scripts" / "visualization"))
+        from plot_deadline_ablation import plot_deadline_ablation  # noqa: PLC0415
         from plot_sweep import plot_results  # noqa: PLC0415
 
         plot_results(out, run_root / "plots")
+        plot_deadline_ablation(out, run_root / "plots" / "deadline_ablation")
     return out
 
 

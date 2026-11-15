@@ -51,6 +51,9 @@ FLEET_SHAPES = {
 
 SCHEDULER_AXES = {
     "dynamic-action": ("alpha",),
+    "max-batch": ("deadline_mode",),
+    "greedy-deadline": ("deadline_mode",),
+    "starvation": ("deadline_mode",),
 }
 
 
@@ -70,6 +73,7 @@ class Args:
     max_batch_sizes: tuple[int, ...] = (5,)
     alphas: tuple[float, ...] = (1.0,)
     """Only reaches dynamic-action; variants collapse for every other scheduler."""
+    deadline_modes: tuple[str, ...] = ("mirror",)
     num_steps: int = 10
     port: int = 8080
 
@@ -97,14 +101,15 @@ def _server_configs(args: Args) -> list[tuple[str, serve.Args]]:
     single file instead of becoming duplicate sweep cases.
     """
     label_batch = len(args.max_batch_sizes) > 1
+    label_mode = len(args.deadline_modes) > 1
     seen: set[tuple] = set()
     configs: list[tuple[str, serve.Args]] = []
 
-    for scheduler, batch, alpha in itertools.product(
-        args.schedulers, args.max_batch_sizes, args.alphas
+    for scheduler, batch, alpha, deadline_mode in itertools.product(
+        args.schedulers, args.max_batch_sizes, args.alphas, args.deadline_modes
     ):
         axes = SCHEDULER_AXES.get(scheduler, ())
-        values = {"alpha": alpha}
+        values = {"alpha": alpha, "deadline_mode": deadline_mode}
         config = SchedulerConfig(
             scheduling_algorithm=scheduler,
             **{axis: values[axis] for axis in axes},
@@ -117,6 +122,8 @@ def _server_configs(args: Args) -> list[tuple[str, serve.Args]]:
         name = scheduler
         if "alpha" in axes:
             name += f"_alpha{_num(alpha)}"
+        if "deadline_mode" in axes and label_mode:
+            name += f"_{deadline_mode}"
         if label_batch:
             name += f"_b{batch}"
 

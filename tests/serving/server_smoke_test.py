@@ -200,6 +200,7 @@ def _run_server_scenario(result_queue: mp.Queue) -> None:
                 "scheduler": {
                     "scheduling_algorithm": TWO_ROBOT_ALGORITHM,
                     "alpha": 1.0,
+                    "deadline_mode": "mirror",
                 },
             }
             reset = client.post("/reset")

@@ -40,6 +40,7 @@ class Case:
             "seed": self.seed,
             "max_batch_size": server.max_batch_size,
             "alpha": server.scheduler.alpha,
+            "deadline_mode": server.scheduler.deadline_mode,
             "weights": ",".join(f"{robot.weight:g}" for robot in self.experiment.robots),
         }
 

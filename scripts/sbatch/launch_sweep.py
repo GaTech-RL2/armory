@@ -164,7 +164,12 @@ def requeue(run_root: pathlib.Path, *, dry_run: bool) -> None:
 
 def submit_collector(run_root: pathlib.Path, job_ids: list[str], args: argparse.Namespace) -> str:
     dependency_ids = [job_id.split(";", 1)[0] for job_id in job_ids if job_id]
-    cmd = ["sbatch", "--parsable", f"--dependency=afterany:{':'.join(dependency_ids)}"]
+    cmd = [
+        "sbatch",
+        "--parsable",
+        f"--export=ALL,ARMORY_SCRIPTS_DIR={HERE}",
+        f"--dependency=afterany:{':'.join(dependency_ids)}",
+    ]
     if args.account:
         cmd.append(f"--account={args.account}")
     cmd += [str(HERE / "collect_results.sh"), str(run_root)]

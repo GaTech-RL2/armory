@@ -32,18 +32,21 @@ class RequestScheduler(ABC):
         self._config = config
         self._batch_queue = batch_queue
         self._max_batch_size = max_batch_size
+        self._deadline_mode = config.deadline_mode
 
         self.latency_tracker = EMALatencyTracker()
         self.mirror = Mirror(self.latency_tracker)
 
         self.next_batch_id = itertools.count(1)
         self._in_flight = 0
+        self._pending: dict[RobotID, SlotRequest] = {}
         self._drain_fn: Callable[[], None] | None = None
 
     def update(self, request: SlotRequest) -> None:
         self.latency_tracker.update_obs(
             request.robot_id, request.arrival_timestamp, request.request_timestamp
         )
+        self._pending[request.robot_id] = request
         self.mirror.receive_request(request)
 
     def on_batch_completed(self, batch: ResponseBatch) -> None:
@@ -51,6 +54,7 @@ class RequestScheduler(ABC):
         # dropped-everything batches from polluting the size-0 infer-latency seed.
         if batch.batch_size > 0:
             self.latency_tracker.update_infer(batch.batch_size, batch.inference_duration)
+        self._in_flight = max(0, self._in_flight - 1)
         self.mirror.update_batch_completion(batch)
 
     def update_ack(self, notification: AckNotification) -> None:
@@ -74,12 +78,16 @@ class RequestScheduler(ABC):
         logger.debug("schedule stage=mirror_next_avail")
         next_avail = self.mirror.next_time_server_available()
         logger.debug("schedule stage=mirror_in_flight_count")
-        in_flight = self.mirror.in_flight_batches_count
+        in_flight = self.in_flight_count
         logger.debug("schedule stage=mirror_schedulable robots=%d", len(self.mirror.robots))
-        candidate_ids = self.mirror.schedulable_robot_ids()
-        candidates = [self.mirror.robots[robot_id].last_request for robot_id in candidate_ids]
+        if self._deadline_mode in ("mirror", "arithmetic"):
+            candidate_ids = self.mirror.schedulable_robot_ids()
+            candidates = [self.mirror.robots[robot_id].last_request for robot_id in candidate_ids]
+        else:
+            candidates = list(self._pending.values())
+            candidate_ids = [request.robot_id for request in candidates]
         logger.debug("schedule stage=mirror_deadlines robots=%d", len(self.mirror.robots))
-        deadlines = self.mirror.deadlines() if self.mirror.robots else {}
+        deadlines = self.deadlines()
 
         logger.debug(
             "schedule stage=enter candidates=%d in_flight=%d slack=%+.3fs robots=%d",
@@ -125,6 +133,7 @@ class RequestScheduler(ABC):
                 logger.debug(
                     "schedule stage=dispatched batch_id=%d idle=%.3fs", batch_id, batch.duration
                 )
+                self._in_flight += 1
                 scheduled_ids: list[RobotID] = []
             else:
                 chunks = self.mirror.queue_batch([slot.robot_id for slot in batch], batch_id)
@@ -141,7 +150,10 @@ class RequestScheduler(ABC):
                     len(batch),
                     [slot.robot_id for slot in batch],
                 )
+                self._in_flight += 1
                 scheduled_ids = [slot.robot_id for slot in batch]
+                for robot_id in scheduled_ids:
+                    self._pending.pop(robot_id, None)
             decisions.append(
                 SchedulerDecision(
                     scheduler_name=type(self).__name__,
@@ -163,6 +175,28 @@ class RequestScheduler(ABC):
 
         return decisions
 
+    @property
+    def in_flight_count(self) -> int:
+        if self._deadline_mode in ("mirror", "arithmetic"):
+            return self.mirror.in_flight_batches_count
+        return self._in_flight
+
+    def deadlines(self) -> dict[RobotID, float]:
+        if self._deadline_mode == "mirror":
+            return self.mirror.deadlines()
+        if self._deadline_mode == "arithmetic":
+            return {
+                robot_id: robot.steps[-1].time
+                + max(0, robot.max_overall_action_step + 1 - robot.steps[-1].next_action_step)
+                / robot.control_hz
+                for robot_id, robot in self.mirror.robots.items()
+            }
+        if self._deadline_mode == "client":
+            return {robot_id: req.deadline for robot_id, req in self._pending.items()}
+        if self._deadline_mode == "fcfs":
+            return {robot_id: req.request_timestamp for robot_id, req in self._pending.items()}
+        raise ValueError(f"Unknown deadline_mode {self._deadline_mode!r}")
+
     @abstractmethod
     def get_next_batches(
         self, candidates: list[SlotRequest]
@@ -178,6 +212,7 @@ class RequestScheduler(ABC):
 
     def reset_robot(self, robot_id: str) -> None:
         self.mirror.reset_robot(robot_id)
+        self._pending.pop(robot_id, None)
         # self.latency_tracker.clear(robot_id)
 
     def reset_all(self) -> None:
@@ -191,3 +226,5 @@ class RequestScheduler(ABC):
         """
         self.mirror.clear_all()
         self.latency_tracker.clear_all()
+        self._pending.clear()
+        self._in_flight = 0

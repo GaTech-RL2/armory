@@ -8,7 +8,7 @@ from dataclasses import asdict
 
 from fastapi import FastAPI, HTTPException, Request
 
-from armory.serving.protocol import SchedulerConfig, ServerMetadata
+from armory.serving.protocol import DEADLINE_MODES, SchedulerConfig, ServerMetadata
 from armory.serving.scheduler import SCHEDULER_REGISTRY
 from armory.serving.schemas import Reconfigure, ResetAll
 from armory.serving.server_runtime import ServerState, write_metadata
@@ -49,12 +49,19 @@ def register_routes(
                 detail=f"Unknown scheduling_algorithm {algorithm!r}; "
                 f"available: {sorted(SCHEDULER_REGISTRY)}",
             )
+        deadline_mode = body.get("deadline_mode") or state.config.scheduler.deadline_mode
+        if deadline_mode not in DEADLINE_MODES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unknown deadline_mode {deadline_mode!r}; available: {list(DEADLINE_MODES)}",
+            )
 
         config = state.config.model_copy(
             update={
                 "scheduler": SchedulerConfig(
                     scheduling_algorithm=algorithm,
                     alpha=state.config.scheduler.alpha,
+                    deadline_mode=deadline_mode,
                 )
             }
         )
